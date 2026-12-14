@@ -1,9 +1,9 @@
 /* kanri.js — 全アプリ共通の管理（司さんだけ）
  * ・パスワードで入る → exally_admins に自分の行が在る人だけ先へ
  * ・上でアプリを切り替え → 人ごとの plan（無料・有料・お試し・停止）を一覧で見て切り替える
- * ・招待URLを作る（1人に1本・1回だけ・7日）→ 送る／写す
+ * ・招待URLを作る（1本を何人でも・期限なし・取り消すと新しくは入れない）→ 行ごとに 送る／写す・入った人の一覧
  * 倉庫の向き先は js/supa-config.js（名札）だけが持つ。
- * 一覧のアドレスは客の書いた字でなく auth.users から（rpc app_admin_list）。招待の印は app_invites から。
+ * 一覧のアドレスは客の書いた字でなく auth.users から（rpc app_admin_list）。招待の印は app_invite_uses から（003 の前は app_invites）。
  */
 (function () {
   'use strict';
@@ -33,7 +33,12 @@
   var PLANS = [['free', '無料'], ['paid', '有料'], ['trial', 'お試し'], ['disabled', '停止']];
   var PAGE = 500;
 
-  var rows = [], invites = [], cur = '', me = '';
+  var rows = [], invites = [], tries = [], cur = '', me = '';
+  // v10：招待の生の字（取り消していない物）と入った人。003 の前の倉庫は関数が無い＝空（それ以外の誤りは止めて字を出す）
+  var links = {}, uses = [], made = {};
+  // 招待の確かめ待ち（claim が止めた訳）＝この (app, uid) は直に無料にしても claim を通すまで無料にならない
+  var TRY_WHY = { need_clean_ashiba: '招待を使う前から、この人の{app}の記録（入れたデータ・ファイル）が在ります', not_ready_ashiba: '{app}の記録を数える仕組みが動きませんでした', need_clean_mfa: '二段階の確かめが付いている', need_clean_identity: 'メール以外の入口が付いている', need_clean_change: 'アドレス・電話の変更が確かめ待ち' };
+  function tryOf(id, app) { return tries.filter(function (t) { return t.uid === id && t.app === app; })[0]; }
   // お試し・停止へ下げるのは2回押し（5秒）＝持ち主の行を1回で止めるとその端末が業務を始められなくなる（ダイコメ 11-20 の注）
   var DOWN = { trial: 1, disabled: 1 }, ARM_MS = 5000, arm = null;
 
@@ -56,6 +61,16 @@
       if (!r.data || r.data.length === 0) throw new Error('途中で読めなくなった（' + got.length + '/' + total + '）');
     }
     return got;
+  }
+
+  // 無いかもしれない関数（003 の前）を読む：「関数が無い」（PGRST202・42883）だけ空にする
+  async function readOpt(name) {
+    try { return await readAll(function (a, b) { return sb.rpc(name, {}, { count: 'exact' }).range(a, b); }); }
+    catch (e) { if (e && (e.code === 'PGRST202' || e.code === '42883')) return []; throw e; }
+  }
+  function inviteUrlOf(i) {
+    var t = made[i.id] || links[i.id], base = CFG.invite && CFG.invite[i.app];
+    return (!i.revoked_at && base && /^[0-9a-f]{64}$/.test(t || '')) ? base + '#invite=' + t : '';
   }
 
   // ── 入る ──
@@ -82,6 +97,9 @@
     try {
       rows = await readAll(function (a, b) { return sb.rpc('app_admin_list', {}, { count: 'exact' }).range(a, b); });
       invites = await readAll(function (a, b) { return sb.rpc('app_invite_list', {}, { count: 'exact' }).range(a, b); });
+      tries = await readAll(function (a, b) { return sb.rpc('app_invite_tries_list', {}, { count: 'exact' }).range(a, b); });
+      links = {}; (await readOpt('app_invite_links')).forEach(function (l) { links[l.id] = l.url_token; });
+      uses = await readOpt('app_invite_uses_list');
     } catch (e) { toast('読めませんでした：' + (e.message || e)); return; }
     drawApps(); draw();
   }
@@ -97,13 +115,25 @@
 
   function drawApps() {
     var list = [''].concat(appsInUse());
+    var keep = $('apps').scrollLeft;
     $('apps').innerHTML = list.map(function (k) {
       return '<button type="button" data-app="' + esc(k) + '" aria-pressed="' + (k === cur) + '">' + esc(k ? (prodByKey(k) ? prodByKey(k).name : k) : '全部') + '</button>';
     }).join('');
     Array.prototype.forEach.call($('apps').querySelectorAll('button'), function (b) {
       b.onclick = function () { cur = b.getAttribute('data-app'); drawApps(); draw(); };
     });
+    $('apps').scrollLeft = keep;
+    showCurTab();
   }
+  // 選んだ製品の札を横に動く列の見える所へ寄せる（作り直しで位置が0に戻る・回転や幅の変化でも外へ出さない）
+  function showCurTab() {
+    var c = $('apps'), b = c.querySelector('button[aria-pressed="true"]');
+    if (!b) return;
+    var cr = c.getBoundingClientRect(), br = b.getBoundingClientRect(), pad = 8;
+    if (br.left < cr.left) c.scrollLeft -= (cr.left - br.left) + pad;
+    else if (br.right > cr.right) c.scrollLeft += (br.right - cr.right) + pad;
+  }
+  window.addEventListener('resize', showCurTab);
 
   function draw() {
     var mine = rows.filter(function (r) { return inCur(r.app); });
@@ -117,20 +147,53 @@
     var base = ia && CFG.invite && CFG.invite[ia];
     $('inviteBox').classList.toggle('hide', !cur);
     $('mkInvite').disabled = !base;
-    $('inviteNote').textContent = !cur ? '' : (base ? curName() + ' に1人だけ無料で入れるURLを作ります（7日・1回だけ）。' : curName() + ' はまだ招待の着く所がありません。');
-    $('inviteOut').classList.add('hide');
+    $('inviteNote').textContent = !cur ? '' : (base ? 'このURLを送ると、受け取った人は何人でも' + curName() + 'をずっと無料で使えます。止めたい時は［取り消す］。' : curName() + ' はまだ招待の着く所がありません。');
     var inv = cur ? invites.filter(function (i) { return inCur(i.app); }) : [];
     $('invites').innerHTML = inv.map(function (i) {
-      var st = i.used_at ? ('使った：' + esc(i.used_email || '')) : i.revoked_at ? '取り消し' : (new Date(i.expires_at) <= new Date() ? '切れた' : '未使用（' + ymd(i.expires_at) + 'まで）');
-      var btn = (!i.used_at && !i.revoked_at && new Date(i.expires_at) > new Date()) ? '<button class="btn-sub" type="button" data-revoke="' + esc(i.id) + '">取り消す</button>' : '';
-      return '<div class="inv"><span>' + ymd(i.created_at) + ' ' + st + '</span>' + btn + '</div>';
+      var who = uses.filter(function (u) { return u.invite_id === i.id; }).map(function (u) { return u.email; });
+      if (!who.length && i.used_email) who = [i.used_email];
+      var url = inviteUrlOf(i), id = esc(i.id), body;
+      if (i.revoked_at) body = '<div class="inv-st">取り消し（新しくは入れません）</div>';
+      else if (url) body = '<div class="inv-url" data-url="' + id + '">' + esc(url) + '</div><div class="seg">'
+        + '<button class="btn-sub" type="button" data-share="' + id + '">送る</button>'
+        + '<button class="btn-sub" type="button" data-copy="' + id + '">写す</button>'
+        + '<button class="btn-sub" type="button" data-revoke="' + id + '">取り消す</button></div>';
+      else body = '<div class="inv-st">このURLはもう出せません。取り消して作り直してください</div><div class="seg">'
+        + '<button class="btn-sub" type="button" data-revoke="' + id + '">取り消す</button></div>';
+      return '<div class="invrow" data-inv="' + id + '"><div>' + ymd(i.created_at) + '・入った人 ' + who.length + '人</div>' + body
+        + (who.length ? '<ul class="inv-who">' + who.map(function (m) { return '<li>' + esc(m) + '</li>'; }).join('') + '</ul>' : '') + '</div>';
     }).join('');
+    function urlById(id) { var i = invites.filter(function (x) { return x.id === id; })[0]; return i ? inviteUrlOf(i) : ''; }
+    Array.prototype.forEach.call($('invites').querySelectorAll('[data-share]'), function (b) {
+      b.onclick = async function () {
+        var u = urlById(b.getAttribute('data-share')); if (!u) return;
+        if (navigator.share) { try { await navigator.share({ text: curName() + 'の招待です', url: u }); } catch (e) { /* 閉じただけ */ } }
+        else copyUrl(u);
+      };
+    });
+    Array.prototype.forEach.call($('invites').querySelectorAll('[data-copy]'), function (b) {
+      b.onclick = function () { var u = urlById(b.getAttribute('data-copy')); if (u) copyUrl(u); };
+    });
+    var tr = cur ? tries.filter(function (t) { return inCur(t.app); }) : [];
+    $('tries').innerHTML = tr.length ? '<h3>招待の確かめ待ち</h3>' + tr.map(function (t) {
+      var ok = /ashiba/.test(t.reason) && !t.ashiba_ok_at ? '<button class="btn-sub" type="button" data-ashiba-ok="' + esc(t.uid) + '" data-app="' + esc(t.app) + '">本人の物と確かめた</button>' : '';
+      return '<div class="inv" data-try="' + esc(t.uid) + '"><span>' + esc(t.email || '') + '・' + esc((TRY_WHY[t.reason] || t.reason).replace('{app}', label(t.app))) + (t.ashiba_ok_at ? '・確かめ済み（本人がもう一度受けると無料）' : '') + '</span>' + ok + '</div>';
+    }).join('') : '';
+    Array.prototype.forEach.call($('tries').querySelectorAll('[data-ashiba-ok]'), function (b) {
+      b.onclick = async function () {
+        b.disabled = true;
+        var r = await sb.rpc('app_invite_ashiba_ok', { p_app: b.getAttribute('data-app'), p_uid: b.getAttribute('data-ashiba-ok') });
+        if (r.error || r.data !== true) { toast('変えられませんでした'); b.disabled = false; return; }
+        toast('確かめ済みにしました。本人が招待をもう一度受けると無料になります', 4000); load();
+      };
+    });
     Array.prototype.forEach.call($('invites').querySelectorAll('[data-revoke]'), function (b) {
       b.onclick = async function () {
         b.disabled = true;
         var r = await sb.rpc('app_invite_revoke', { p_id: b.getAttribute('data-revoke') });
         if (r.error || r.data !== true) { toast('取り消せませんでした'); b.disabled = false; return; }
-        toast('取り消しました'); load();
+        delete made[b.getAttribute('data-revoke')];
+        toast('取り消しました。もう入った人は無料のままです', 3000); load();
       };
     });
     // 人
@@ -140,9 +203,9 @@
       var seg = PLANS.map(function (p) {
         return '<button type="button" data-plan="' + p[0] + '" aria-pressed="' + (r.plan === p[0]) + '" data-id="' + esc(r.account_id) + '" data-app="' + esc(r.app) + '">' + p[1] + '</button>';
       }).join('');
-      return '<div class="row"><div class="who">' + esc(r.email || '（アドレス無し）') + (r.account_id === me ? '<span class="tag">自分</span>' : '') + (r.invited ? '<span class="tag">招待</span>' : '') + (r.is_anonymous ? '<span class="tag">匿名</span>' : '') + '</div>'
+      return '<div class="row"><div class="who">' + esc(r.email || '（アドレス無し）') + (r.account_id === me ? '<span class="tag">自分</span>' : '') + (r.invited ? '<span class="tag">招待</span>' : '') + (r.is_anonymous ? '<span class="tag">匿名</span>' : '') + (tryOf(r.account_id, r.app) ? '<span class="tag">招待の確かめ待ち</span>' : '') + '</div>'
         + '<div class="sub">' + esc(label(r.app)) + '・' + ymd(r.created_at) + 'から' + (r.expires_at ? '・' + ymd(r.expires_at) + 'まで' : '') + '</div>'
-        + '<div class="seg">' + seg + '</div></div>';
+        + '<div class="seg">' + seg + '</div>' + (tryOf(r.account_id, r.app) ? '<div class="err">招待の確かめが済むまで無料になりません</div>' : '') + '</div>';
     }).join('') : '<p class="sub">' + esc((!mine.length && cur && prodByKey(cur) && prodByKey(cur).note) || (mine.length ? '合う人はいません。' : 'まだ誰もいません。')) + '</p>';
     Array.prototype.forEach.call($('list').querySelectorAll('.seg button'), function (b) {
       b.onclick = function () {
@@ -179,29 +242,21 @@
   }
 
   // ── 招待 ──
-  var lastUrl = '';
+  async function copyUrl(u) {
+    try { await navigator.clipboard.writeText(u); toast('写しました'); } catch (e) { toast('写せませんでした'); }
+  }
   $('mkInvite').onclick = async function () {
     var ia = inviteApp(cur), base = ia && CFG.invite && CFG.invite[ia];
     if (!base) return;
     $('mkInvite').disabled = true;
     var r = await sb.rpc('app_invite_create', { p_app: ia });
     $('mkInvite').disabled = false;
+    if (r.error && /not_ready/.test(r.error.message || '')) { toast(curName() + ' はまだ招待の準備（アプリ側の確かめ）が済んでいません', 4000); return; }
     if (r.error || !r.data || !r.data.token) { toast('作れませんでした'); return; }
-    lastUrl = base + '#invite=' + r.data.token;
-    $('inviteUrl').textContent = lastUrl;
-    $('inviteOut').classList.remove('hide');
-    invites.unshift({ id: r.data.id, app: ia, created_at: new Date().toISOString(), expires_at: r.data.expires_at });
-    var keep = lastUrl; draw(); lastUrl = keep;
-    $('inviteUrl').textContent = lastUrl; $('inviteOut').classList.remove('hide');
-  };
-  $('share').onclick = async function () {
-    if (!lastUrl) return;
-    if (navigator.share) { try { await navigator.share({ text: curName() + 'の招待です', url: lastUrl }); } catch (e) { /* 閉じただけ */ } }
-    else { $('copy').onclick(); }
-  };
-  $('copy').onclick = async function () {
-    if (!lastUrl) return;
-    try { await navigator.clipboard.writeText(lastUrl); toast('写しました'); } catch (e) { toast('写せませんでした'); }
+    made[r.data.id] = r.data.token;
+    invites.unshift({ id: r.data.id, app: ia, created_at: new Date().toISOString(), expires_at: r.data.expires_at, revoked_at: null });
+    draw();
+    toast('招待URLを作りました');
   };
 
   sb.auth.getSession().then(function (s) { if (s.data.session) start(); else show('login'); });
