@@ -200,7 +200,7 @@ try {
 
     // ★製品で並べる（司さん 11-20）★：Rakunally に本体と給与がまとまる・Exally とダイコメは行0でも出る・給料明細/請求書は出さない
     const names = (await page.locator('#apps button').allTextContents()).map(x => x.trim());
-    check('製品の並び＝全部・Rakunally・Exally・ダイコメ・麻雀・Castally（給料明細・請求書は無い）', ['全部', 'Rakunally', 'Exally', 'ダイコメ', '麻雀', 'Castally'].every(n => names.includes(n)) && !names.some(n => /給料明細|請求書|^suite$|^payslip$/.test(n)), JSON.stringify(names));
+    check('製品の並び＝全部・Rakunally・Exally・ダイコメ・麻雀・Castally・サロン（給料明細・請求書は無い）', ['全部', 'Rakunally', 'Exally', 'ダイコメ', '麻雀', 'Castally', 'サロン'].every(n => names.includes(n)) && !names.some(n => /給料明細|請求書|^suite$|^payslip$/.test(n)), JSON.stringify(names));
     await page.click('#apps button[data-app="rakunally"]');
     const [dbRk] = await sql(`select count(*)::int n from exally.app_entitlements where app in ('suite','payslip')`);
     const nRk = await page.locator('#list .row').count();

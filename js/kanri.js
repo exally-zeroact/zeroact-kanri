@@ -22,7 +22,8 @@
     { key: 'exally', name: 'Exally', apps: ['exally'], note: 'Exally の権利は Rakunally と分ける途中です（今は Rakunally の「本体」の行で決まっています）。' },
     { key: 'daiko', name: 'ダイコメ', apps: ['daiko'], note: 'ダイコメはまだこの表で使える・使えないを決めていません（招待の無料が入ると行ができます）。' },
     { key: 'mahjong', name: '麻雀', apps: ['mahjong'] },
-    { key: 'nomiya', name: 'Castally', apps: ['nomiya'] }
+    { key: 'nomiya', name: 'Castally', apps: ['nomiya'] },
+    { key: 'salon', name: 'サロン', apps: ['salon'], note: 'サロンはまだログインが無いテスト版です（ログインが付くと、使う人がここに並びます）。' }
   ];
   function prodOf(app) { return PRODUCTS.filter(function (p) { return p.apps.indexOf(app) >= 0; })[0] || null; }
   function prodByKey(k) { return PRODUCTS.filter(function (p) { return p.key === k; })[0] || null; }
